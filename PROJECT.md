@@ -13,8 +13,8 @@ Repo **público**: nunca coloque segredos, URLs internas ou dados de clientes em
 - UI: Tailwind CSS 4, Radix UI via shadcn, TanStack Query, React Hook Form + Zod, Zustand, ky
 - WebSocket: `ws`
 - Node 22+
-- Testes: **não há testes automatizados**. A validação é `npm run lint` e `npm run typecheck`
-- Distribuição: instalador Windows gerado no GitHub Actions. `build.yml` roda em tags `v*`; `release.yml` é manual (`workflow_dispatch`, com escolha do tipo de bump). O README fala em build a cada merge em `main`/`develop`, mas o repo só tem `main` e os workflows não rodam em merge. Confirme com o Igor antes de mexer em CI/release
+- Testes: **não há testes automatizados**. A validação é `npm run lint` e `npm run typecheck` (é o que o CI `fabrica-ci` roda)
+- Distribuição: instalador Windows gerado no GitHub Actions. `build.yml` roda em tags `v*`; `release.yml` é manual (`workflow_dispatch`, com escolha do tipo de bump). Os workflows de build/release não rodam em merge. Confirme com o Igor antes de mexer em CI/release
 
 ## Estrutura
 - `src/main/`: processo principal
@@ -24,7 +24,7 @@ Repo **público**: nunca coloque segredos, URLs internas ou dados de clientes em
 - `build/`, `resources/`, `electron-builder.yml`: empacotamento
 
 ## Fluxo de branches
-- Só existe a branch `main`; PRs apontam para ela. Não é publicado pelo Easypanel: a distribuição é pelo instalador (GitHub Releases).
+- `develop` recebe os PRs (a fábrica faz merge automático lá); `main` só recebe PR `develop` → `main`, feito pelo Igor. O release (`release.yml`) continua manual, a partir da `main`. Não é publicado pelo Easypanel: a distribuição é pelo instalador (GitHub Releases).
 
 ## Convenções
 - O renderer não acessa Node diretamente: tudo passa pelo preload

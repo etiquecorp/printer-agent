@@ -1,0 +1,73 @@
+# Fábrica Etiquê: merge automático na develop. Sem IA, só regras.
+# DESLIGADO por padrão: só roda com a variável de repositório FABRICA_AUTO_MERGE = true
+# (Settings → Secrets and variables → Actions → Variables). Para ligar, o app etique-reviewer
+# também precisa de Contents: Read and write.
+# Faz merge (squash) só se TODAS as condições valerem:
+#   PR aberto para develop, fora de rascunho, aberto pelo etique-dev
+#   última review do etique-reviewer = APPROVED no commit atual
+#   check "ci" verde no commit atual
+#   PR e issue sem risk:high / needs-human
+#   nenhum arquivo em .github/ (os agentes nem podem mexer lá). O resto entra sozinho:
+#   a revisão humana acontece no PR develop → main.
+name: fabrica-merge
+
+on:
+  pull_request_review:
+    types: [submitted]
+  workflow_run:
+    workflows: [fabrica-ci]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  merge:
+    if: vars.FABRICA_AUTO_MERGE == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Token do etique-reviewer
+        id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.REVIEWER_APP_ID }}
+          private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+
+      - name: Confere as regras e faz o merge
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
+          REVIEWER: ${{ steps.app.outputs.app-slug }}[bot]
+          DEV_BOT: etique-dev[bot]
+        run: |
+          set -euo pipefail
+          [ -n "${PR:-}" ] || { echo "Sem PR no evento."; exit 0; }
+          pare() { echo "Sem merge: $1"; exit 0; }
+
+          P="$(gh pr view "$PR" --json state,isDraft,baseRefName,headRefOid,author,labels,body,files)"
+          [ "$(jq -r .state <<<"$P")" = OPEN ] || pare "PR não está aberto"
+          [ "$(jq -r .isDraft <<<"$P")" = false ] || pare "rascunho"
+          [ "$(jq -r .baseRefName <<<"$P")" = develop ] || pare "destino não é develop"
+          AUTHOR="$(jq -r .author.login <<<"$P")"
+          [ "$AUTHOR" = "$DEV_BOT" ] || [ "$AUTHOR" = "app/${DEV_BOT%\[bot\]}" ] || pare "autor $AUTHOR não é o agente de dev"
+          SHA="$(jq -r .headRefOid <<<"$P")"
+
+          LABELS="$(jq -r '[.labels[].name] | join(" ")' <<<"$P")"
+          ISSUE="$(jq -r .body <<<"$P" | grep -oiE '(closes|fixes|resolves) #[0-9]+' | head -1 | grep -oE '[0-9]+' || true)"
+          [ -n "$ISSUE" ] && LABELS="$LABELS $(gh issue view "$ISSUE" --json labels --jq '[.labels[].name] | join(" ")')"
+          grep -qwE 'risk:high|needs-human' <<<"$LABELS" && pare "risco alto ou needs-human"
+
+          SENSIVEIS="$(jq -r '.files[].path' <<<"$P" | grep -E '^\.github/' || true)"
+          [ -z "$SENSIVEIS" ] || pare "arquivos sensíveis: $SENSIVEIS"
+
+          LAST="$(gh api "repos/$GH_REPO/pulls/$PR/reviews" --paginate --jq "[.[] | select(.user.login == \"$REVIEWER\" and .state != \"COMMENTED\")] | last | \"\(.state) \(.commit_id)\"")"
+          [ "$LAST" = "APPROVED $SHA" ] || pare "sem aprovação do revisor no commit atual ($LAST)"
+
+          CI="$(gh api "repos/$GH_REPO/commits/$SHA/check-runs?check_name=ci" --jq '[.check_runs[].conclusion] | if length == 0 then "nenhum" elif all(. == "success") then "success" else "falhou-ou-rodando" end')"
+          [ "$CI" = success ] || pare "CI: $CI"
+
+          # Falha aqui (conflito, proteção da develop) termina o job com erro: o fabrica-alerta roda de novo e, se falhar outra vez, avisa.
+          gh pr merge "$PR" --squash --match-head-commit "$SHA" || { echo "::error::Merge do PR #$PR falhou."; exit 1; }
+          echo "Merge feito: PR #$PR"

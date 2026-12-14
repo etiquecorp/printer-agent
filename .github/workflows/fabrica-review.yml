@@ -1,0 +1,107 @@
+# Fábrica Etiquê: agente revisor.
+# Gatilho: PR para develop (aberto, atualizado, reaberto, saiu de rascunho).
+# O Claude lê o diff e a spec da issue vinculada ("Closes #N"), comenta nas linhas e devolve
+# um veredito; o passo final (sem IA) envia a review formal como etique-reviewer.
+# Ele não faz merge: o merge automático é outro workflow (fabrica-merge.yml), desligado por padrão.
+name: fabrica-review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [develop]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: fabrica-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    # PR de fork não recebe os secrets; o revisor é só para PRs deste repositório.
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PR: ${{ github.event.pull_request.number }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+    steps:
+      - name: Token do etique-reviewer
+        id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.REVIEWER_APP_ID }}
+          private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
+
+      - name: Prepara diff, spec e prompt
+        id: ctx
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          mkdir -p fabrica-task
+          echo "fabrica-task/" >> .git/info/exclude
+          gh pr diff "$PR" > fabrica-task/pr.diff
+          gh pr view "$PR" --json title,body,files \
+            --jq '"# PR #'"$PR"': \(.title)\n\n\(.body)\n\n## Arquivos\n\([.files[] | "- \(.path) (+\(.additions)/-\(.deletions))"] | join("\n"))"' \
+            > fabrica-task/pr.md
+          ISSUE="$(grep -oiE '(closes|fixes|resolves) #[0-9]+' <<<"$PR_BODY" | head -1 | grep -oE '[0-9]+' || true)"
+          if [ -n "$ISSUE" ]; then
+            gh issue view "$ISSUE" --json number,title,body,labels \
+              --jq '"# Issue #\(.number): \(.title)\n\nLabels: \([.labels[].name] | join(", "))\n\n\(.body)"' \
+              > fabrica-task/issue.md
+          else
+            echo "PR sem issue vinculada: revise pelo diff e pela descrição do PR." > fabrica-task/issue.md
+          fi
+          # O prompt vem da branch de destino, não do PR (o PR não muda as regras do próprio revisor).
+          {
+            echo 'prompt<<FABRICA_EOF'
+            git show "origin/${BASE_REF}:.github/fabrica/review-prompt.md" | sed "s/{{PR}}/$PR/g"
+            echo 'FABRICA_EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Claude revisa
+        id: claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ steps.app.outputs.token }}
+          # PRs do agente de dev são abertos pelo app etique-dev.
+          allowed_bots: etique-dev[bot]
+          classify_inline_comments: 'false'
+          prompt: ${{ steps.ctx.outputs.prompt }}
+          claude_args: >-
+            --max-turns 40
+            --allowedTools "Read,Glob,Grep,mcp__github_inline_comment__create_inline_comment"
+            --json-schema '{"type":"object","properties":{"verdict":{"type":"string","enum":["approve","request_changes"]},"summary":{"type":"string"},"blocking":{"type":"array","items":{"type":"string"}}},"required":["verdict","summary"]}'
+
+      - name: Envia a review
+        if: always() && steps.ctx.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          RESULT: ${{ steps.claude.outputs.structured_output }}
+          EXEC_FILE: ${{ steps.claude.outputs.execution_file }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          jq -e 'type == "object"' <<<"${RESULT:-}" >/dev/null 2>&1 || RESULT='{}'
+          VERDICT="$(jq -r '.verdict // empty' <<<"$RESULT")"
+          SUMMARY="$(jq -r '.summary // empty' <<<"$RESULT")"
+          BLOCKING="$(jq -r '.blocking // [] | map("- " + .) | join("\n")' <<<"$RESULT")"
+          BODY="$(printf '%s\n\n%s\n\n_Revisor da fábrica. Execução: %s_' "$SUMMARY" "$BLOCKING" "$RUN_URL")"
+          case "$VERDICT" in
+            approve)         gh pr review "$PR" --approve --body "$BODY" ;;
+            request_changes) gh pr review "$PR" --request-changes --body "$BODY" ;;
+            *)
+              ERR=""
+              [ -n "${EXEC_FILE:-}" ] && [ -f "$EXEC_FILE" ] && ERR="$(jq -r '[.[]? | select(.type == "result" and .is_error == true) | .result // .subtype] | last // empty' "$EXEC_FILE" 2>/dev/null | head -c 500 || true)"
+              gh pr review "$PR" --comment --body "⚠️ O revisor não concluiu. Revisão humana necessária.${ERR:+ Erro: \`$ERR\`} Execução: $RUN_URL" ;;
+          esac

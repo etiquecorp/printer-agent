@@ -1,0 +1,96 @@
+# Fábrica Etiquê: agente de desenvolvimento.
+# Gatilho: label "ready-for-dev" numa issue (aplicada pelo bot de triagem ou pelo Igor).
+# O Claude só edita arquivos e roda os scripts npm de validação; quem cria branch, faz commit, push e abre o PR
+# é o script .github/fabrica/dev-finalize.sh, com a identidade do GitHub App etique-dev.
+# Issues de eventos rodam o workflow da branch padrão do repo.
+name: fabrica-dev
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: fabrica-dev-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  dev:
+    if: >-
+      github.event.label.name == 'ready-for-dev' &&
+      github.event.issue.state == 'open' &&
+      !contains(github.event.issue.labels.*.name, 'needs-human') &&
+      !contains(github.event.issue.labels.*.name, 'risk:high')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ISSUE: ${{ github.event.issue.number }}
+    steps:
+      - name: Token do etique-dev
+        id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.DEV_APP_ID }}
+          private-key: ${{ secrets.DEV_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v4
+        with:
+          ref: develop
+          token: ${{ steps.app.outputs.token }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Dependências
+        run: npm ci
+        env:
+          HUSKY: '0'
+
+      - name: Marca a issue e prepara a spec
+        id: ctx
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          gh issue edit "$ISSUE" --add-label in-progress --remove-label ready-for-dev
+          # Copia o script final antes do Claude rodar: ele não pode alterar o que vem depois.
+          cp .github/fabrica/dev-finalize.sh "$RUNNER_TEMP/dev-finalize.sh"
+          mkdir -p fabrica-task
+          echo "fabrica-task/" >> .git/info/exclude
+          gh issue view "$ISSUE" --json number,title,body,labels \
+            --jq '"# Issue #\(.number): \(.title)\n\nLabels: \([.labels[].name] | join(", "))\n\n\(.body)"' \
+            > fabrica-task/issue.md
+          {
+            echo 'prompt<<FABRICA_EOF'
+            sed "s/{{ISSUE}}/$ISSUE/g" .github/fabrica/dev-prompt.md
+            echo 'FABRICA_EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Claude implementa
+        id: claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ steps.app.outputs.token }}
+          base_branch: develop
+          prompt: ${{ steps.ctx.outputs.prompt }}
+          claude_args: >-
+            --max-turns 80
+            --permission-mode acceptEdits
+            --allowedTools "Read,Glob,Grep,Edit,MultiEdit,Write,Bash(npm run lint:*),Bash(npm run typecheck:*),Bash(npm run format:*)"
+            --json-schema '{"type":"object","properties":{"status":{"type":"string","enum":["implemented","spec_gap","failed"]},"summary":{"type":"string"},"tests":{"type":"string"},"questions":{"type":"array","items":{"type":"string"}}},"required":["status","summary"]}'
+
+      - name: Commit, push e PR (ou devolve a issue)
+        if: always() && steps.ctx.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          RESULT: ${{ steps.claude.outputs.structured_output }}
+          CLAUDE_OUTCOME: ${{ steps.claude.outcome }}
+          EXEC_FILE: ${{ steps.claude.outputs.execution_file }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash "$RUNNER_TEMP/dev-finalize.sh"

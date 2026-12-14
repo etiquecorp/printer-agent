@@ -1,0 +1,144 @@
+# Fábrica Etiquê: ciclo de correção do agente de dev.
+# Gatilho: o etique-reviewer pede mudança num PR do etique-dev para develop.
+# O Claude lê a review e a spec, corrige na mesma branch e roda a validação; o script
+# .github/fabrica/fix-finalize.sh faz commit e push (o push dispara de novo CI e revisor).
+# Máximo de 2 rodadas, contadas pelos commits de correção já enviados no PR; depois aplica needs-human e para.
+# Scripts, regras e prompt vêm da develop, não da branch do PR.
+name: fabrica-dev-fix
+
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: fabrica-dev-fix-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  fix:
+    if: >-
+      github.event.review.state == 'changes_requested' &&
+      github.event.review.user.login == 'etique-reviewer[bot]' &&
+      github.event.pull_request.user.login == 'etique-dev[bot]' &&
+      github.event.pull_request.base.ref == 'develop' &&
+      github.event.pull_request.state == 'open' &&
+      startsWith(github.event.pull_request.head.ref, 'feat/issue-') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PR: ${{ github.event.pull_request.number }}
+      REVIEW_ID: ${{ github.event.review.id }}
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      MAX_ROUNDS: '2'
+    steps:
+      - name: Token do etique-dev
+        id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.DEV_APP_ID }}
+          private-key: ${{ secrets.DEV_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          token: ${{ steps.app.outputs.token }}
+          fetch-depth: 0
+
+      - name: Confere rodadas e prepara review, spec e prompt
+        id: ctx
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          REVIEW_BODY: ${{ github.event.review.body }}
+        run: |
+          git fetch -q origin develop
+          # Regras e scripts da develop (o PR não muda o que roda depois do Claude).
+          git show origin/develop:.github/fabrica/fix-finalize.sh > "$RUNNER_TEMP/fix-finalize.sh"
+          ISSUE="$(grep -oiE '(closes|fixes|resolves) #[0-9]+' <<<"$PR_BODY" | head -1 | grep -oE '[0-9]+' || true)"
+          echo "issue=$ISSUE" >> "$GITHUB_OUTPUT"
+
+          # Rodada = commits de correção que o fix-finalize.sh já enviou neste PR + 1. Contar reviews
+          # incluiria pedidos de antes do ciclo existir e os que voltam a cada Update branch.
+          DONE="$(git log --format=%s "origin/develop..HEAD" | grep -c '^Correções da review (rodada' || true)"
+          ROUND="$((DONE + 1))"
+          echo "round=$ROUND" >> "$GITHUB_OUTPUT"
+          if [ "$ROUND" -gt "$MAX_ROUNDS" ]; then
+            gh pr edit "$PR" --add-label needs-human
+            [ -n "$ISSUE" ] && gh issue edit "$ISSUE" --add-label needs-human
+            gh pr comment "$PR" --body "🛑 Já foram $DONE rodadas de correção (limite: $MAX_ROUNDS) e o revisor ainda pede mudança. Revisão humana necessária."
+            echo "stop=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          mkdir -p fabrica-task
+          echo "fabrica-task/" >> .git/info/exclude
+          if [ -n "$ISSUE" ]; then
+            gh issue view "$ISSUE" --json number,title,body,labels \
+              --jq '"# Issue #\(.number): \(.title)\n\nLabels: \([.labels[].name] | join(", "))\n\n\(.body)"' > fabrica-task/issue.md
+          else
+            echo "PR sem issue vinculada." > fabrica-task/issue.md
+          fi
+          {
+            echo "# Review do etique-reviewer (rodada $ROUND)"
+            echo
+            printf '%s\n\n' "$REVIEW_BODY"
+            echo "## Comentários nas linhas"
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews/$REVIEW_ID/comments" --paginate \
+              --jq '.[] | "### \(.path):\(.line // .original_line // "?")\n\(.body)\n"'
+          } > fabrica-task/review.md
+          git diff "origin/develop...HEAD" > fabrica-task/pr.diff
+          git show origin/develop:.github/fabrica/dev-prompt.md > fabrica-task/dev-rules.md
+          {
+            echo 'prompt<<FABRICA_EOF'
+            git show origin/develop:.github/fabrica/fix-prompt.md | sed "s/{{PR}}/$PR/g; s/{{ROUND}}/$ROUND/g"
+            echo 'FABRICA_EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        if: steps.ctx.outputs.stop != 'true'
+        with:
+          node-version: 22
+          cache: npm
+      - name: Dependências
+        if: steps.ctx.outputs.stop != 'true'
+        run: npm ci
+        env:
+          HUSKY: '0'
+
+      - name: Claude corrige
+        id: claude
+        if: steps.ctx.outputs.stop != 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ steps.app.outputs.token }}
+          # Quem dispara é a review do etique-reviewer; o PR é do etique-dev.
+          allowed_bots: etique-reviewer[bot],etique-dev[bot]
+          base_branch: develop
+          # O autor do PR é o etique-dev[bot]: a action não confirma write access de apps e bloquearia
+          # os comandos npm. Seguro porque o job só roda em PR do etique-dev vindo deste repositório (sem fork).
+          restrict_untrusted_prs: "false"
+          prompt: ${{ steps.ctx.outputs.prompt }}
+          claude_args: >-
+            --max-turns 60
+            --permission-mode acceptEdits
+            --allowedTools "Read,Glob,Grep,Edit,MultiEdit,Write,Bash(npm run lint:*),Bash(npm run typecheck:*),Bash(npm run format:*)"
+            --json-schema '{"type":"object","properties":{"status":{"type":"string","enum":["fixed","disagree","failed"]},"summary":{"type":"string"},"tests":{"type":"string"}},"required":["status","summary"]}'
+
+      - name: Commit e push na branch do PR (ou pede humano)
+        if: always() && steps.ctx.outcome == 'success' && steps.ctx.outputs.stop != 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          ISSUE: ${{ steps.ctx.outputs.issue }}
+          ROUND: ${{ steps.ctx.outputs.round }}
+          RESULT: ${{ steps.claude.outputs.structured_output }}
+          CLAUDE_OUTCOME: ${{ steps.claude.outcome }}
+          EXEC_FILE: ${{ steps.claude.outputs.execution_file }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash "$RUNNER_TEMP/fix-finalize.sh"
