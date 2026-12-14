@@ -1,0 +1,143 @@
+# Alertas da fábrica: só avisa quando a fábrica parou e precisa de uma ação do Igor.
+# Cada alerta vira um comentário na issue "📣 Alertas da fábrica" (label fabrica-alertas) do repo
+# etiquecorp/service, a mesma de todos os repos, comentado pelo etique-dev. Um poller no VPS lê os
+# comentários novos e manda cada um pro WhatsApp do Igor, sem passar pelo LLM.
+#
+# Avisa quando:
+#   - um workflow de agente falha duas vezes seguidas (na primeira falha este workflow só manda
+#     rodar de novo os jobs que falharam, sem avisar);
+#   - uma issue ou PR recebe needs-human, spec-gap ou risk:high;
+#   - o revisor aprova um PR e falta o merge (com o merge automático ligado, só PRs que não são
+#     da fábrica; os da fábrica o fabrica-merge mergeia, e se o merge falhar chega o alerta de falha).
+# Falha de CI não avisa: o fabrica-ci-fix corrige os PRs da fábrica e o fabrica-develop-vermelha
+# abre uma issue para a fábrica quando a develop quebra. Se eles desistirem, chega o needs-human.
+name: fabrica-alerta
+
+on:
+  workflow_run:
+    workflows: [fabrica-dev, fabrica-review, fabrica-dev-fix, fabrica-ci-fix, fabrica-develop-vermelha, fabrica-merge]
+    types: [completed]
+  issues:
+    types: [labeled]
+  pull_request:
+    types: [labeled]
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  issues: write
+  actions: write   # para rodar de novo um agente que falhou
+  contents: read
+
+# Sem concurrency de propósito: o GitHub só guarda 1 execução pendente por grupo e descarta as outras,
+# o que perderia alertas que chegam juntos. Cada evento roda por conta própria.
+
+jobs:
+  alerta:
+    # PR de fork não tem acesso aos secrets: nada a avisar.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Token do etique-dev para a issue de alertas do service
+        id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.DEV_APP_ID }}
+          private-key: ${{ secrets.DEV_APP_PRIVATE_KEY }}
+          owner: etiquecorp
+          repositories: service
+
+      - name: Monta e publica o alerta
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          ACTIONS_TOKEN: ${{ github.token }}
+          ALERT_REPO: etiquecorp/service
+          AUTO_MERGE: ${{ vars.FABRICA_AUTO_MERGE }}
+        run: |
+          set -euo pipefail
+          # Tudo vem do arquivo do evento via jq: títulos e branches nunca são interpolados no script.
+          j() { jq -r "$1 // empty" "$GITHUB_EVENT_PATH"; }
+          NL=$'\n'
+          MSG=""
+
+          case "$GITHUB_EVENT_NAME" in
+            workflow_run)
+              WF="$(j .workflow_run.name)"
+              CONC="$(j .workflow_run.conclusion)"
+              TITLE="$(j .workflow_run.display_title)"
+              URL="$(j .workflow_run.html_url)"
+              RUN_ID="$(j .workflow_run.id)"
+              ATTEMPT="$(j .workflow_run.run_attempt)"
+              FALHOU=false
+              case "$CONC" in failure|timed_out|startup_failure) FALHOU=true ;; esac
+
+              if $FALHOU; then
+                if [ "${ATTEMPT:-1}" -lt 2 ] && GH_TOKEN="$ACTIONS_TOKEN" gh run rerun "$RUN_ID" --failed --repo "$GITHUB_REPOSITORY"; then
+                  # Primeira falha: costuma ser instabilidade (API, timeout). Roda de novo e não avisa.
+                  echo "${WF} falhou na tentativa ${ATTEMPT}; rodando de novo os jobs que falharam."
+                elif [ "${ATTEMPT:-1}" -lt 2 ]; then
+                  MSG="⚠️ ${WF} falhou e não consegui rodar de novo sozinho: precisa de você.${NL}${TITLE}${NL}${URL}"
+                else
+                  MSG="⚠️ ${WF} falhou de novo (tentativa ${ATTEMPT}): precisa de você.${NL}${TITLE}${NL}${URL}"
+                fi
+              fi
+              ;;
+
+            issues|pull_request)
+              LABEL="$(j .label.name)"
+              case "$LABEL" in needs-human|spec-gap|risk:high) ;; *) exit 0 ;; esac
+              if [ "$GITHUB_EVENT_NAME" = "issues" ]; then
+                KIND="Issue"; NUM="$(j .issue.number)"; TITLE="$(j .issue.title)"; URL="$(j .issue.html_url)"
+              else
+                # O dev-fix marca o PR e a issue juntos: o alerta da issue já basta.
+                [[ "$(j .pull_request.head.ref)" == feat/issue-* ]] && exit 0
+                KIND="PR"; NUM="$(j .pull_request.number)"; TITLE="$(j .pull_request.title)"; URL="$(j .pull_request.html_url)"
+              fi
+              case "$LABEL" in
+                needs-human) WHY="precisa de revisão humana" ;;
+                spec-gap)    WHY="tem lacuna na especificação" ;;
+                risk:high)   WHY="é risco alto: a fábrica não pega, fica com você" ;;
+              esac
+              MSG="🙋 ${KIND} #${NUM} ${WHY} (${LABEL}).${NL}${TITLE}${NL}${URL}"
+              ;;
+
+            pull_request_review)
+              [ "$(j .review.state)" = "approved" ] || exit 0
+              [ "$(j .review.user.login)" = "etique-reviewer[bot]" ] || exit 0
+              # Com o merge automático ligado, PR da fábrica para a develop entra sozinho: não há o que avisar.
+              if [ "${AUTO_MERGE:-}" = "true" ] && [ "$(j .pull_request.user.login)" = "etique-dev[bot]" ] \
+                  && [ "$(j .pull_request.base.ref)" = "develop" ]; then
+                echo "Merge automático cuida deste PR."; exit 0
+              fi
+              MSG="✅ PR #$(j .pull_request.number) aprovado pelo revisor, falta o seu merge.${NL}$(j .pull_request.title)${NL}$(j .pull_request.html_url)"
+              ;;
+          esac
+
+          if [ -z "$MSG" ]; then
+            echo "Nada para avisar."
+            exit 0
+          fi
+
+          ISSUE_ALERTAS() {
+            gh issue list --repo "$ALERT_REPO" --label fabrica-alertas --state open --limit 20 \
+              --json number --jq 'map(.number) | min // empty'
+          }
+          ISSUE="$(ISSUE_ALERTAS)"
+          if [ -z "$ISSUE" ]; then
+            gh label create fabrica-alertas --repo "$ALERT_REPO" --color 5319e7 \
+              --description "Issue onde a fábrica registra os alertas lidos pelo WhatsApp" --force
+            URL_NOVA="$(gh issue create --repo "$ALERT_REPO" --label fabrica-alertas \
+              --title "📣 Alertas da fábrica" \
+              --body "Cada comentário aqui é um alerta da fábrica. Um poller no VPS lê os novos e manda pro WhatsApp. Não feche esta issue.")"
+            MINHA="${URL_NOVA##*/}"
+            # Dois alertas simultâneos podem criar a issue ao mesmo tempo: fica a de menor número, a outra é fechada.
+            ISSUE="$(ISSUE_ALERTAS)"
+            if [ -n "$ISSUE" ] && [ "$MINHA" != "$ISSUE" ]; then
+              gh issue close "$MINHA" --repo "$ALERT_REPO" --comment "Duplicada de #$ISSUE." || true
+            fi
+            ISSUE="${ISSUE:-$MINHA}"
+          fi
+
+          MSG="[${GITHUB_REPOSITORY#*/}] ${MSG}"
+          printf '%s\n' "$MSG"
+          gh issue comment "$ISSUE" --repo "$ALERT_REPO" --body "$MSG"

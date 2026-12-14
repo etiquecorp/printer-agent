@@ -1,0 +1,38 @@
+# Fábrica Etiquê: cria (ou atualiza) as labels que a fábrica usa.
+# Roda quando este arquivo chega na develop e também pode ser disparado à mão (Actions → Run workflow).
+name: fabrica-labels
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop]
+    paths: [.github/workflows/fabrica-labels.yml]
+
+permissions:
+  issues: write
+
+jobs:
+  labels:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cria as labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh label create "ready-for-dev" --color 0052cc --description "Spec pronta: gatilho do agente de dev" --force
+          gh label create "in-progress" --color 5319e7 --description "Em desenvolvimento" --force
+          gh label create "needs-human" --color e99695 --description "Precisa de decisão humana" --force
+          gh label create "spec-gap" --color f9d0c4 --description "Spec incompleta" --force
+          gh label create "status:triage" --color d4c5f9 --description "Em triagem" --force
+          gh label create "develop-vermelha" --color b60205 --description "A develop está vermelha; a fábrica corrige por esta issue" --force
+          gh label create "risk:low" --color c2e0c6 --description "Risco baixo" --force
+          gh label create "risk:medium" --color fbca04 --description "Risco médio" --force
+          gh label create "risk:high" --color b60205 --description "Risco alto: liberação manual" --force
+          gh label create "size:S" --color ededed --description "Um comportamento, poucos arquivos" --force
+          gh label create "size:M" --color bfdadc --description "Fluxo completo entre camadas" --force
+          gh label create "type:bug" --color d73a4a --description "Algo não funciona" --force
+          gh label create "type:chore" --color c5def5 --description "Sem efeito visível ao usuário" --force
+          gh label create "type:feature" --color 1d76db --description "Capacidade nova" --force
+          gh label create "type:melhoria" --color 0e8a16 --description "Muda comportamento existente" --force

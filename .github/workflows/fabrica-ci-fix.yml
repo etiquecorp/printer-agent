@@ -1,0 +1,181 @@
+# Fábrica Etiquê: o agente de dev corrige o CI dos próprios PRs.
+# Gatilho: o fabrica-ci falha num PR do etique-dev (branch feat/issue-*) para develop.
+# O Claude lê o log da falha e a spec, corrige na mesma branch e roda os testes; o script
+# .github/fabrica/fix-finalize.sh (KIND=ci) faz commit e push, e o push dispara de novo o CI e o revisor.
+# Não age se a develop também está vermelha (quem corrige é a issue aberta pelo fabrica-develop-vermelha),
+# a não ser no próprio PR que corrige essa issue.
+# Máximo de 2 rodadas, contadas pelos commits "Correções do CI" já enviados no PR; depois aplica needs-human.
+# workflow_run sempre roda este arquivo como está na develop, nunca a versão do PR.
+name: fabrica-ci-fix
+
+on:
+  workflow_run:
+    workflows: [fabrica-ci]
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read     # log do CI que falhou e estado do CI da develop
+  id-token: write
+
+jobs:
+  fix:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      startsWith(github.event.workflow_run.head_branch, 'feat/issue-') &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.pull_requests[0].number
+    # Mesmo grupo do fabrica-dev-fix: as duas correções nunca enviam commits para a mesma branch ao mesmo tempo.
+    concurrency:
+      group: fabrica-dev-fix-${{ github.event.workflow_run.pull_requests[0].number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+      HEAD_REF: ${{ github.event.workflow_run.head_branch }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      CI_RUN_ID: ${{ github.event.workflow_run.id }}
+      MAX_ROUNDS: '2'
+    steps:
+      - name: Token do etique-dev
+        id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.DEV_APP_ID }}
+          private-key: ${{ secrets.DEV_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_branch }}
+          token: ${{ steps.app.outputs.token }}
+          fetch-depth: 0
+
+      - name: Confere se a falha é do PR e prepara log, spec e prompt
+        id: ctx
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          ACTIONS_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          para() { echo "$1"; echo "stop=true" >> "$GITHUB_OUTPUT"; exit 0; }
+          R="$GITHUB_REPOSITORY"
+          git fetch -q origin develop
+          # Regras e scripts da develop (o PR não muda o que roda depois do Claude).
+          git show origin/develop:.github/fabrica/fix-finalize.sh > "$RUNNER_TEMP/fix-finalize.sh"
+
+          PRJ="$(gh api "repos/$R/pulls/$PR")"
+          pr() { jq -r "$1 // empty" <<<"$PRJ"; }
+          [ "$(pr .state)" = "open" ] || para "PR #$PR não está aberto."
+          [ "$(pr .user.login)" = "etique-dev[bot]" ] || para "PR #$PR não é do etique-dev."
+          [ "$(pr .base.ref)" = "develop" ] || para "PR #$PR não é para a develop."
+          [ "$(pr .head.sha)" = "$HEAD_SHA" ] || para "Este CI é de um commit antigo: o PR já tem commit novo, que terá o próprio CI."
+          jq -e '[.labels[].name] | index("needs-human")' <<<"$PRJ" >/dev/null && para "PR #$PR já está com needs-human."
+
+          ISSUE="$(pr .body | grep -oiE '(closes|fixes|resolves) #[0-9]+' | head -1 | grep -oE '[0-9]+' || true)"
+          echo "issue=$ISSUE" >> "$GITHUB_OUTPUT"
+
+          # Se a develop está vermelha, a falha provavelmente veio de lá: quem corrige é a issue de develop vermelha.
+          # Exceção: o próprio PR que corrige essa issue.
+          CORRIGE_DEVELOP=false
+          if [ -n "$ISSUE" ] && gh issue view "$ISSUE" --repo "$R" --json labels --jq '[.labels[].name] | index("develop-vermelha")' | grep -q '[0-9]'; then
+            CORRIGE_DEVELOP=true
+          fi
+          DEV_CI="$(GH_TOKEN="$ACTIONS_TOKEN" gh api "repos/$R/actions/workflows/fabrica-ci.yml/runs?branch=develop&event=push&status=completed&per_page=10" \
+              --jq '[.workflow_runs[] | select(.conclusion | IN("success", "failure", "timed_out", "startup_failure"))][0].conclusion // ""')"
+          if ! $CORRIGE_DEVELOP; then
+            case "$DEV_CI" in failure|timed_out|startup_failure)
+              para "A develop também está vermelha: a correção vai pela issue de develop vermelha, não por este PR." ;;
+            esac
+          fi
+
+          # Rodada = commits de correção do CI já enviados neste PR + 1.
+          DONE="$(git log --format=%s "origin/develop..HEAD" | grep -c '^Correções do CI (rodada' || true)"
+          ROUND="$((DONE + 1))"
+          echo "round=$ROUND" >> "$GITHUB_OUTPUT"
+          if [ "$ROUND" -gt "$MAX_ROUNDS" ]; then
+            gh pr edit "$PR" --add-label needs-human
+            [ -n "$ISSUE" ] && gh issue edit "$ISSUE" --add-label needs-human
+            gh pr comment "$PR" --body "🛑 Já foram $DONE rodadas de correção do CI (limite: $MAX_ROUNDS) e o CI continua falhando. Revisão humana necessária."
+            para "Limite de rodadas atingido."
+          fi
+
+          mkdir -p fabrica-task
+          echo "fabrica-task/" >> .git/info/exclude
+          if [ -n "$ISSUE" ]; then
+            gh issue view "$ISSUE" --json number,title,body,labels \
+              --jq '"# Issue #\(.number): \(.title)\n\nLabels: \([.labels[].name] | join(", "))\n\n\(.body)"' > fabrica-task/issue.md
+          else
+            echo "PR sem issue vinculada." > fabrica-task/issue.md
+          fi
+
+          # Log só dos passos que falharam; cada linha vem como "job<TAB>passo<TAB>horário texto".
+          GH_TOKEN="$ACTIONS_TOKEN" gh run view "$CI_RUN_ID" --repo "$R" --log-failed > "$RUNNER_TEMP/ci.log" 2>/dev/null || true
+          limpa() { cut -f3- | sed -E 's/^[0-9TZ:.-]+ //'; }
+          {
+            echo "# CI que falhou: $GITHUB_SERVER_URL/$R/actions/runs/$CI_RUN_ID"
+            echo
+            echo "## Erros encontrados"
+            echo '```'
+            grep -E 'error|Error|✖' "$RUNNER_TEMP/ci.log" | limpa | head -80 || true
+            echo '```'
+            echo
+            echo "## Final do log (passos que falharam)"
+            echo '```'
+            limpa < "$RUNNER_TEMP/ci.log" | tail -n 400 | cut -c1-400
+            echo '```'
+          } > fabrica-task/ci-log.md
+          [ -s "$RUNNER_TEMP/ci.log" ] || echo "(Log indisponível: rode \`npm run lint && npm run typecheck\` para ver a falha.)" >> fabrica-task/ci-log.md
+
+          git diff "origin/develop...HEAD" > fabrica-task/pr.diff
+          git show origin/develop:.github/fabrica/dev-prompt.md > fabrica-task/dev-rules.md
+          {
+            echo 'prompt<<FABRICA_EOF'
+            git show origin/develop:.github/fabrica/ci-fix-prompt.md | sed "s/{{PR}}/$PR/g; s/{{ROUND}}/$ROUND/g"
+            echo 'FABRICA_EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        if: steps.ctx.outputs.stop != 'true'
+        with:
+          node-version: 22
+          cache: npm
+      - name: Dependências
+        if: steps.ctx.outputs.stop != 'true'
+        run: npm ci
+        env:
+          HUSKY: '0'
+
+      - name: Claude corrige o CI
+        id: claude
+        if: steps.ctx.outputs.stop != 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ steps.app.outputs.token }}
+          # Quem dispara o CI é o push do etique-dev (ou o Igor, no Update branch).
+          allowed_bots: etique-dev[bot],etique-reviewer[bot]
+          base_branch: develop
+          # O job só roda em PR do etique-dev vindo deste repositório (sem fork).
+          restrict_untrusted_prs: "false"
+          prompt: ${{ steps.ctx.outputs.prompt }}
+          claude_args: >-
+            --max-turns 60
+            --permission-mode acceptEdits
+            --allowedTools "Read,Glob,Grep,Edit,MultiEdit,Write,Bash(npm run lint:*),Bash(npm run typecheck:*),Bash(npm run format:*)"
+            --json-schema '{"type":"object","properties":{"status":{"type":"string","enum":["fixed","from_develop","failed"]},"summary":{"type":"string"},"tests":{"type":"string"}},"required":["status","summary"]}'
+
+      - name: Commit e push na branch do PR (ou pede humano)
+        if: always() && steps.ctx.outcome == 'success' && steps.ctx.outputs.stop != 'true'
+        env:
+          KIND: ci
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          ISSUE: ${{ steps.ctx.outputs.issue }}
+          ROUND: ${{ steps.ctx.outputs.round }}
+          RESULT: ${{ steps.claude.outputs.structured_output }}
+          CLAUDE_OUTCOME: ${{ steps.claude.outcome }}
+          EXEC_FILE: ${{ steps.claude.outputs.execution_file }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash "$RUNNER_TEMP/fix-finalize.sh"

@@ -1,0 +1,33 @@
+# Fábrica Etiquê: CI. Roda em todo PR para develop/main e em todo push na develop.
+# Este repo não tem testes automatizados: a validação é npm run lint e npm run typecheck.
+# O job "ci" é o check exigido pela proteção da develop e pelo merge automático.
+name: fabrica-ci
+
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fabrica-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HUSKY: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck

@@ -1,0 +1,127 @@
+# Fábrica Etiquê: develop vermelha vira issue de bug para a fábrica corrigir.
+# Gatilho: o fabrica-ci termina num push na develop (merge).
+# - Falhou e não há issue aberta com a label develop-vermelha: abre uma com os testes que falharam e
+#   aplica ready-for-dev, e o fabrica-dev pega. Tudo com o token do etique-dev, porque eventos feitos
+#   com o GITHUB_TOKEN não disparam outros workflows.
+# - Falhou e já existe issue aberta: só comenta o run novo nela.
+# - Passou e existe issue aberta: se a fábrica ainda não pegou, fecha (outro merge já resolveu);
+#   se já pegou, só comenta.
+# workflow_run sempre roda este arquivo como está na develop.
+name: fabrica-develop-vermelha
+
+on:
+  workflow_run:
+    workflows: [fabrica-ci]
+    types: [completed]
+    branches: [develop]
+
+permissions:
+  contents: read
+  actions: read     # log do CI que falhou
+
+jobs:
+  bug:
+    # Runs cancelados (o fabrica-ci cancela o anterior a cada push) não dizem nada sobre a develop.
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'develop' &&
+      contains(fromJSON('["success", "failure", "timed_out"]'), github.event.workflow_run.conclusion)
+    concurrency:
+      group: fabrica-develop-vermelha
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Token do etique-dev
+        id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.DEV_APP_ID }}
+          private-key: ${{ secrets.DEV_APP_PRIVATE_KEY }}
+
+      - name: Abre, atualiza ou fecha a issue de develop vermelha
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          ACTIONS_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Tudo vem do arquivo do evento via jq: a mensagem do commit nunca é interpolada no script.
+          j() { jq -r "$1 // empty" "$GITHUB_EVENT_PATH"; }
+          NL=$'\n'
+          R="$GITHUB_REPOSITORY"
+          CONC="$(j .workflow_run.conclusion)"
+          RUN_ID="$(j .workflow_run.id)"
+          URL="$(j .workflow_run.html_url)"
+          SHA="$(j .workflow_run.head_sha)"
+          COMMIT="$(j .workflow_run.display_title | head -1)"
+          ABERTA="$(gh issue list --repo "$R" --label develop-vermelha --state open --limit 20 \
+              --json number --jq 'map(.number) | min // empty')"
+
+          if [ "$CONC" = "success" ]; then
+            [ -n "$ABERTA" ] || { echo "Develop verde e nenhuma issue aberta."; exit 0; }
+            if gh issue view "$ABERTA" --repo "$R" --json labels --jq '[.labels[].name] | index("in-progress")' | grep -q '[0-9]'; then
+              gh issue comment "$ABERTA" --repo "$R" \
+                --body "🟢 A develop voltou a ficar verde (${URL}). A fábrica já está trabalhando nesta issue: confira se o PR dela ainda é necessário."
+            else
+              gh issue close "$ABERTA" --repo "$R" \
+                --comment "🟢 A develop voltou a ficar verde (${URL}) antes da fábrica pegar esta issue. Fechando."
+            fi
+            exit 0
+          fi
+
+          # Erros, do log dos passos que falharam ("job<TAB>passo<TAB>horário texto").
+          GH_TOKEN="$ACTIONS_TOKEN" gh run view "$RUN_ID" --repo "$R" --log-failed > log.txt 2>/dev/null || true
+          limpa() { cut -f3- | sed -E 's/^[0-9TZ:.-]+ //'; }
+          FALHAS="$(grep -E 'error|Error|✖' log.txt | limpa | head -40 || true)"
+          FALHAS="${FALHAS:-(não achei as linhas de erro no log: veja o run)}"
+
+          if [ -n "$ABERTA" ]; then
+            gh issue comment "$ABERTA" --repo "$R" --body "🔴 A develop continua vermelha depois do commit \`${SHA:0:7}\`: ${COMMIT}${NL}${NL}Run: ${URL}${NL}${NL}\`\`\`${NL}${FALHAS}${NL}\`\`\`"
+            exit 0
+          fi
+
+          FINAL="$(limpa < log.txt | tail -n 150 | cut -c1-300 | head -c 30000)"
+          cat > body.md <<EOF
+          ## Contexto
+          O CI da develop falhou depois do commit \`${SHA:0:7}\`: ${COMMIT}
+          Issue aberta automaticamente pelo workflow fabrica-develop-vermelha.
+
+          Run que falhou: ${URL}
+
+          ### Erros
+          \`\`\`
+          ${FALHAS}
+          \`\`\`
+
+          <details><summary>Final do log</summary>
+
+          \`\`\`
+          ${FINAL:-(log indisponível)}
+          \`\`\`
+          </details>
+
+          ## Critérios de aceite
+          - \`npm run lint\` e \`npm run typecheck\` passam sem erro.
+          - O PR explica a causa da falha e corrige o código.
+          - Nenhuma regra do lint é desligada e não entra \`eslint-disable\`, \`@ts-ignore\` ou \`any\` só para passar.
+
+          ## Fora de escopo
+          - Qualquer mudança que não seja necessária para a develop voltar a ficar verde.
+          EOF
+
+          gh label create develop-vermelha --repo "$R" --color b60205 \
+            --description "A develop está vermelha; a fábrica corrige por esta issue" 2>/dev/null || true
+          gh label create type:bug --repo "$R" --color d73a4a --description "Bug" 2>/dev/null || true
+          NOVA="$(gh issue create --repo "$R" --label develop-vermelha --label type:bug \
+              --title "Develop vermelha: o CI quebrou em ${SHA:0:7}" --body-file body.md)"
+          NOVA="${NOVA##*/}"
+          # Dois runs vermelhos seguidos podem criar a issue ao mesmo tempo: fica a de menor número.
+          PRIMEIRA="$(gh issue list --repo "$R" --label develop-vermelha --state open --limit 20 \
+              --json number --jq 'map(.number) | min // empty')"
+          if [ -n "$PRIMEIRA" ] && [ "$PRIMEIRA" != "$NOVA" ]; then
+            gh issue close "$NOVA" --repo "$R" --comment "Duplicada de #${PRIMEIRA}." || true
+            exit 0
+          fi
+          # A label em separado gera o evento "labeled" que dispara o fabrica-dev.
+          gh issue edit "$NOVA" --repo "$R" --add-label ready-for-dev
+          echo "Aberta a issue #${NOVA}."
